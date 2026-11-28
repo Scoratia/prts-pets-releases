@@ -1,0 +1,112 @@
+name: Verify macOS 3.3.1 resumable update flow and existing controls
+
+on:
+  push:
+    branches: [macos-v331-public-build-20261129-r2]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    # Only this one-time build needs access to the unpublished draft asset.
+    permissions:
+      contents: write
+    runs-on: macos-15
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Read the exact Windows candidate from this release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/windows-candidate"
+          gh api repos/Scoratia/prts-pets-releases/releases/assets/806402277 -H 'Accept: application/octet-stream' > "$RUNNER_TEMP/windows-candidate/PRTS.Pets.for.Windows.zip"
+          printf '%s  %s\n' 'e0035889de7ab6609eb8953db24b62c2ab46079abf083fe6d3717be3e294b782' "$RUNNER_TEMP/windows-candidate/PRTS.Pets.for.Windows.zip" | shasum -a 256 -c -
+          cp "$RUNNER_TEMP/windows-candidate/PRTS.Pets.for.Windows.zip" windows-build-input.zip
+
+      - name: Install universal2 build runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-macos11.pkg' -o "$RUNNER_TEMP/python.pkg"
+          test "$(md5 -q "$RUNNER_TEMP/python.pkg")" = '8f4989592c9412e51fcad70273442c22'
+          pkgutil --check-signature "$RUNNER_TEMP/python.pkg"
+          sudo installer -pkg "$RUNNER_TEMP/python.pkg" -target /
+          /Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12 -m venv "$RUNNER_TEMP/python"
+          PY="$RUNNER_TEMP/python/bin/python"
+          export ARCHFLAGS='-arch arm64 -arch x86_64'
+          export CFLAGS='-arch arm64 -arch x86_64'
+          export LDFLAGS='-arch arm64 -arch x86_64'
+          MACOSX_DEPLOYMENT_TARGET=10.13 "$PY" -m pip install --no-binary cffi 'cffi==2.1.1'
+          "$PY" -m pip install 'PyInstaller==6.22.3' 'PySide6-Essentials==6.10.2' 'certifi==2026.10.23' 'pypinyin==0.55.0'
+          "$PY" -m pip install --no-deps 'PyNaCl==1.6.2'
+          "$PY" -m pip check
+          /usr/bin/lipo "$("$PY" -c 'import _cffi_backend; print(_cffi_backend.__file__)')" -verify_arch arm64 x86_64
+
+      - name: Build app from compiled input
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/python/bin/python" mac-builder/build_from_binary.py
+
+      - name: Archive and verify signature and both slices
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip='PRTS Pets for macOS.zip'
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent 'mac-dist/PRTS Pets.app' "$zip"
+          /usr/bin/ditto -x -k "$zip" "$RUNNER_TEMP/extracted"
+          app="$RUNNER_TEMP/extracted/PRTS Pets.app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = '3.3.1'
+          /usr/bin/codesign --verify --deep --strict "$app"
+          /usr/bin/lipo "$app/Contents/MacOS/PRTS Pets" -verify_arch arm64 x86_64
+
+      - name: Native keyboard across processes on both slices
+        shell: bash
+        run: |
+          set -euo pipefail
+          for architecture in arm64 x86_64; do
+            profile="$RUNNER_TEMP/keyboard-$architecture"
+            export PRTS_KEYBOARD_FIXTURE="$RUNNER_TEMP/input-$architecture"
+            "$RUNNER_TEMP/python/bin/python" mac-builder/seed_qa_profiles.py "$profile"
+            "$RUNNER_TEMP/python/bin/python" mac-builder/seed_qa_profiles.py "$PRTS_KEYBOARD_FIXTURE"
+            if ! /usr/bin/arch "-$architecture" "$RUNNER_TEMP/extracted/PRTS Pets.app/Contents/MacOS/PRTS Pets" --user-data "$profile" --smoke-seconds 210 --qa-script "$PWD/mac-builder/mac-native-global-qa.py" || ! test -f "$profile/mac-native-keyboard.json"; then
+              cat "$profile/prts-pets.log" || true
+              cat "$PRTS_KEYBOARD_FIXTURE/prts-pets.log" || true
+              exit 1
+            fi
+            cp "$profile/mac-native-keyboard.json" "mac-native-$architecture.json"
+          done
+
+      - name: Check resumable update flow and existing controls on both architectures
+        shell: bash
+        run: |
+          set -euo pipefail
+          for architecture in arm64 x86_64; do
+            profile="$RUNNER_TEMP/qa-$architecture/profile"
+            "$RUNNER_TEMP/python/bin/python" mac-builder/seed_qa_profiles.py "$profile"
+            if [ "$architecture" = 'x86_64' ]; then
+              cp -R "$RUNNER_TEMP/qa-arm64/profile/resources-v2/." "$profile/resources-v2/"
+            fi
+            if ! /usr/bin/arch "-$architecture" "$RUNNER_TEMP/extracted/PRTS Pets.app/Contents/MacOS/PRTS Pets" --user-data "$profile" --smoke-seconds 600 --qa-script "$PWD/mac-builder/acceptance.py" || ! test -f "$profile/acceptance.json"; then
+              cat "$profile/prts-pets.log" || true
+              exit 1
+            fi
+            cp "$profile/acceptance.json" "mac-qa-$architecture.json"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prts-pets-macos-v331
+          path: |
+            PRTS Pets for macOS.zip
+            mac-qa-*.json
+            mac-native-*.json
+          if-no-files-found: error
+          retention-days: 1
