@@ -1,0 +1,56 @@
+name: Verify public 3.3.1 with the previous macOS app
+
+on:
+  push:
+    branches: [macos-v331-public-updater-20261129]
+
+permissions:
+  contents: read
+
+jobs:
+  update-selection:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the published macOS 3.3.0 app and 3.3.1 manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          release='https://github.com/Scoratia/prts-pets-releases/releases/download'
+          old="$RUNNER_TEMP/old.zip"
+          manifest="$RUNNER_TEMP/verified-v331.json"
+          curl --fail --location --retry 3 --max-time 60 "$release/v3.3.0/PRTS.Pets.for.macOS.zip?prts_sha256=c0cd970a77b343562ea439943a58660e39dfe79ebe78118190d52a636b248666" -o "$old"
+          curl --fail --location --retry 3 --max-time 20 "$release/v3.3.1/update.json" -o "$manifest"
+          printf '%s  %s\n' 'c0cd970a77b343562ea439943a58660e39dfe79ebe78118190d52a636b248666' "$old" | shasum -a 256 -c -
+          printf '%s  %s\n' '571ef2adad60a49e9d3729b2481dde78b11c0e7cd60085d5af4ddac6f9da16c8' "$manifest" | shasum -a 256 -c -
+          /usr/bin/ditto -x -k "$old" "$RUNNER_TEMP/previous"
+          app="$RUNNER_TEMP/previous/PRTS Pets.app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = '3.3.0'
+          /usr/bin/codesign --verify --deep --strict "$app"
+          mkdir -p mac-binary-work
+          ln -s "$app/Contents/Resources" mac-binary-work/bootstrap
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test the 3.3.0 updater on arm64 and Rosetta
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/fixture-python"
+          py="$RUNNER_TEMP/fixture-python/bin/python"
+          "$py" -m pip --disable-pip-version-check install -q 'PySide6-Essentials==6.10.2'
+          for architecture in arm64 x86_64; do
+            profile="$RUNNER_TEMP/update-profile-$architecture"
+            "$py" mac-builder/prepare_fixture.py "$profile"
+            cp "$RUNNER_TEMP/verified-v331.json" "$profile/verified-v331.json"
+            "$py" -c 'import json, sys, time; open(sys.argv[1], "w").write(json.dumps({"last_check": time.time()}))' "$profile/update-state.json"
+            executable="$RUNNER_TEMP/previous/PRTS Pets.app/Contents/MacOS/PRTS Pets"
+            if ! /usr/bin/arch "-$architecture" "$executable" --user-data "$profile" --smoke-seconds 80 --qa-script "$PWD/mac-builder/public-updater-qa.py" || ! test -f "$profile/public-updater.json"; then
+              cat "$profile/prts-pets.log" || true
+              exit 1
+            fi
+            echo "$architecture selected $(cat "$profile/public-updater.json")"
+          done
